@@ -1,0 +1,91 @@
+name: build-jar-from-zip
+
+# Startet automatisch, sobald du zuff-v3.zip ins Repo hochlaedst
+# (oder manuell ueber Actions -> build-jar-from-zip -> Run workflow).
+on:
+  push:
+    paths:
+      - 'zuff-v3.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write   # noetig, damit die fertige Jar als Release angelegt werden kann
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: ZIP entpacken
+        run: |
+          ZIP=./zuff-v3.zip
+          if [ ! -f "$ZIP" ]; then
+            echo "zuff-v3.zip wurde nicht gefunden. Lade sie ins Hauptverzeichnis des Repos hoch."
+            exit 1
+          fi
+          echo "Benutze: $ZIP"
+          rm -rf _unpacked
+          mkdir _unpacked
+          unzip -q "$ZIP" -d _unpacked
+          GRADLE_FILE=$(find _unpacked -maxdepth 3 -name build.gradle | head -1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "In der ZIP wurde keine build.gradle gefunden."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$GRADLE_FILE")" >> "$GITHUB_ENV"
+
+      - name: Jar bauen
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon 2>&1 | tee build.log
+
+      - name: Fehler in die Zusammenfassung schreiben
+        if: failure()
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          {
+            echo "## Build fehlgeschlagen - diese Zeilen an Claude schicken"
+            echo '```'
+            grep -E "error:|error\b.*\.java|What went wrong|Execution failed" build.log | head -60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Jar bereitstellen
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          echo "Gefundene Jar-Dateien im Projekt:"
+          find . -name '*.jar' -path '*build*' ! -path './.gradle/*' | head -30
+          find . -path '*/build/libs/*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' -exec cp -v {} "$GITHUB_WORKSPACE/out/" \;
+          if [ -z "$(ls -A "$GITHUB_WORKSPACE/out")" ]; then
+            {
+              echo "## Keine Jar gefunden - diesen Kasten an Claude schicken"
+              echo '```'
+              ls -R build 2>&1 | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Keine fertige Jar gefunden."
+            exit 1
+          fi
+          ls -l "$GITHUB_WORKSPACE/out"
+
+      - name: Jar als Artifact hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuffclient-jar
+          path: out/*.jar
+
+      - name: Release mit der Jar anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "jar-${{ github.run_number }}" out/*.jar \
+            --title "Zuff Client Jar #${{ github.run_number }}" \
+            --notes "Automatisch aus der ZIP gebaut."
